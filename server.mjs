@@ -85,7 +85,7 @@ function sessionDigest(req) {
 }
 function user(req) {
   const digest = sessionDigest(req)
-  return digest ? db.prepare('SELECT email FROM sessions WHERE digest = ? AND expires > ?').get(digest)?.email : undefined
+  return digest ? db.prepare('SELECT email FROM sessions WHERE digest = ? AND expires > ?').get(digest, Date.now())?.email : undefined
 }
 function ipAddress(req) {
   if (env.TRUST_PROXY === '1' && typeof req.headers['x-forwarded-for'] === 'string') {
