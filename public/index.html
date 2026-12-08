@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>临时分享</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header><a href="/">临时分享</a><button id="logout" class="quiet" hidden>退出</button></header>
+    <section id="create" hidden>
+      <h1>分享文件或文本</h1>
+      <form id="share-form">
+        <div class="switch" aria-label="内容类型">
+          <button type="button" id="file-tab" aria-pressed="true">文件</button>
+          <button type="button" id="text-tab" aria-pressed="false">文本</button>
+        </div>
+        <label id="drop" class="drop">
+          <strong id="file-label">选择文件或拖到这里</strong>
+          <input id="file" type="file" aria-label="选择文件">
+        </label>
+        <textarea id="text" aria-label="分享文本" placeholder="在这里粘贴文本" rows="8" hidden></textarea>
+        <div class="actions">
+          <label>有效期 <select id="hours"><option value="24">24 小时</option><option value="48">48 小时</option></select></label>
+          <button id="publish" class="primary">创建链接</button>
+        </div>
+        <p id="quota" class="muted"></p>
+      </form>
+      <form id="login" hidden>
+        <h2>登录后创建链接</h2>
+        <label for="email">邮箱</label>
+        <div class="actions">
+          <input id="email" type="email" autocomplete="email" required>
+          <button id="send-code" type="button">发送验证码</button>
+        </div>
+        <label for="code">验证码</label>
+        <div class="actions">
+          <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required>
+          <button id="verify" class="primary">登录</button>
+        </div>
+      </form>
+      <div id="result" hidden>
+        <label for="link">分享链接</label>
+        <div class="actions"><input id="link" readonly><button id="copy-link" type="button">复制链接</button></div>
+      </div>
+    </section>
+    <section id="receive" hidden>
+      <h1 id="title">正在打开分享</h1>
+      <p id="expiry" class="muted"></p>
+      <pre id="preview" hidden></pre>
+      <div class="actions">
+        <button id="download" class="primary" hidden>下载</button>
+        <button id="copy-text" hidden>复制文本</button>
+      </div>
+    </section>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>

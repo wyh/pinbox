@@ -1,0 +1,29 @@
+# 临时分享
+
+在浏览器中加密文件或文本，生成有效期为 24 或 48 小时的链接。发件人使用邮箱验证码登录，收件人打开链接即可读取或下载。
+
+## Docker 部署
+
+    mkdir temporary-share && cd temporary-share
+    curl -fsSLO https://raw.githubusercontent.com/wyh/temporary-share/main/run.sh
+    curl -fsSL https://raw.githubusercontent.com/wyh/temporary-share/main/.env.example -o .env
+    chmod 600 .env
+
+1. 在 Cloudflare 创建私有 R2 桶，生成只对该桶有对象读写权限的凭据。在桶的生命周期设置里添加两条删除规则，前缀 24h/ 保留 1 天，前缀 48h/ 保留 2 天。应用在链接到期时停止提供对象，R2 随后清理密文。
+2. 在 Resend 验证发件域名，创建仅用于发信的 API key。在 .env 填好 R2 信息、Resend 信息和对外 HTTPS 地址 APP_ORIGIN。
+3. 执行 sh run.sh。将 HTTPS 反向代理指向 127.0.0.1:8080。本地可用 APP_ORIGIN=http://localhost:8080 测试。
+
+脚本默认拉取 ghcr.io/wyh/temporary-share:latest，将 SQLite 保存在 temporary-share-data Docker 数据卷，再次执行可更新镜像。HOST_PORT、CONTAINER_NAME、DATA_VOLUME 和 IMAGE 可通过 shell 环境变量调整。
+
+配置 TRUST_PROXY=1 前，确认反向代理会在 X-Forwarded-For 末尾追加真实连接 IP。默认按服务收到的连接地址限频。代理在单独容器中时，可用 BIND_ADDRESS 调整监听地址，并在网络层限制源站访问。
+
+## 默认限制
+
+- 每个邮箱账号每天 10 次分享，按 UTC 日期重置。
+- 单个文本或文件最多 10 MiB，可通过 MAX_UPLOAD_BYTES 调整，最高 50 MiB。
+- 验证码 10 分钟有效、最多尝试 5 次。发信按邮箱、IP 和全站数量限频，全站默认滚动 24 小时 75 封。
+- 采用单实例 Docker 部署，账号、会话、限额和分享记录都保存在 SQLite。
+
+浏览器用 AES-GCM 加密内容和文件名，密钥放在 URL 的 # 后。持有完整链接的人可以读取内容。到期以前已经复制或下载的内容仍可保留。
+
+MIT License

@@ -1,0 +1,30 @@
+:root { color-scheme: light; font-family: system-ui, sans-serif; color: #17251f; background: #f2f5ef; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+main { max-width: 680px; margin: 7vh auto; padding: 0 18px; }
+header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 22px; min-height: 40px; }
+header a { color: #174b34; text-decoration: none; font-weight: 750; }
+section { background: #fff; border: 1px solid #d8e1d6; border-radius: 18px; padding: clamp(20px, 5vw, 36px); }
+h1 { margin: 0 0 24px; font-size: clamp(24px, 5vw, 34px); overflow-wrap: anywhere; }
+h2 { font-size: 18px; }
+button, input, select, textarea { font: inherit; }
+button, input, select, textarea { border: 1px solid #b7c8bc; border-radius: 8px; background: white; padding: 9px 12px; color: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: .55; cursor: wait; }
+.primary { background: #18543a; color: white; border-color: #18543a; }
+.quiet { background: transparent; }
+.switch, .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.switch { margin-bottom: 12px; }
+button[aria-pressed="true"] { background: #e1ede2; border-color: #739780; }
+.drop { display: grid; justify-items: center; gap: 12px; padding: 32px 12px; text-align: center; border: 1px dashed #739780; border-radius: 10px; overflow-wrap: anywhere; }
+.drop.active { background: #e1ede2; }
+.drop input { max-width: 100%; }
+textarea { display: block; width: 100%; resize: vertical; }
+.actions { margin-top: 12px; }
+.actions input { flex: 1 1 160px; min-width: 0; }
+#share-form .actions { justify-content: space-between; }
+#login, #result { margin-top: 22px; padding-top: 8px; border-top: 1px solid #d8e1d6; }
+#login .actions { margin: 6px 0 14px; }
+.muted { color: #51635a; font-size: 14px; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f2f5ef; padding: 16px; border-radius: 8px; max-height: 65vh; overflow: auto; }
