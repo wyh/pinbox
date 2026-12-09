@@ -1,6 +1,6 @@
 # Pinbox
 
-在浏览器中加密文件或文本，生成有效期为 24 或 48 小时的链接。发件人使用邮箱验证码登录，收件人打开链接即可读取或下载。创建分享后也可生成 6 位数字分享码，把链接发送到另一台电脑。
+在浏览器中加密文件或文本，生成保留 24 或 48 小时的链接。发件人使用邮箱验证码登录，收件人打开链接即可读取或下载。创建分享后也可生成 6 位数字分享码，把链接发送到另一台电脑。
 
 ## Docker 部署
 
@@ -9,13 +9,28 @@
     curl -fsSL https://raw.githubusercontent.com/wyh/pinbox/main/.env.example -o .env
     chmod 600 .env
 
-1. 在 Cloudflare 创建私有 R2 桶，生成只对该桶有对象读写权限的凭据。在桶的生命周期设置里添加两条删除规则，前缀 24h/ 保留 1 天，前缀 48h/ 保留 2 天。应用在链接到期时停止提供对象，R2 随后清理密文。
+1. 在 Cloudflare 创建私有 R2 桶，生成只对该桶有对象读写权限的凭据。在桶的生命周期设置里添加两条删除规则，前缀 24h/ 保留 1 天，前缀 48h/ 保留 2 天。私有桶模式下，应用会在链接到期时停止提供对象，R2 随后清理密文。
 2. 在 Resend 验证发件域名，创建仅用于发信的 API key。在 .env 填好 R2 信息、Resend 信息和对外 HTTPS 地址 APP_ORIGIN。
 3. 执行 sh run.sh。将 HTTPS 反向代理指向 127.0.0.1:8080。本地可用 APP_ORIGIN=http://localhost:8080 测试。
 
 脚本默认拉取 ghcr.io/wyh/pinbox:latest，将 SQLite 保存在 pinbox-data Docker 数据卷，再次执行可更新镜像。HOST_PORT、CONTAINER_NAME、DATA_VOLUME 和 IMAGE 可通过 shell 环境变量调整。
 
 配置 TRUST_PROXY=1 前，确认反向代理会在 X-Forwarded-For 末尾追加真实连接 IP。默认按服务收到的连接地址限频。代理在单独容器中时，可用 BIND_ADDRESS 调整监听地址，并在网络层限制源站访问。
+
+## 可选：浏览器直读 R2
+
+给 Pinbox 专用桶绑定一个独立的 R2 Custom Domain，例如 file.example.com。公开读取适用于整个桶，请只放 Pinbox 生成的密文。在桶的 Settings → CORS Policy 加入：
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://pinbox.example.com"],
+    "AllowedMethods": ["GET"]
+  }
+]
+```
+
+AllowedOrigins 填你的 APP_ORIGIN。在 .env 加上 R2_PUBLIC_ORIGIN=https://file.example.com（只填协议和域名），再执行 sh run.sh。上传继续通过 Pinbox 使用 R2 S3 凭据，下载密文由浏览器直接请求自定义域名。页面显示约 24 或 48 小时，实际删除由 R2 生命周期决定。文件域名建议设置缓存绕过，避免 R2 对象删除后仍能从边缘缓存读取。
 
 ## 跨设备配对
 

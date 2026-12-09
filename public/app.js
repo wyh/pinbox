@@ -43,6 +43,10 @@ async function refresh() {
   session = await (await request('/api/session')).json()
   $('logout').hidden = !session.email
   $('login').hidden = true
+  $('retention-label').textContent = session.directDownloads ? '保留时长' : '有效期'
+  for (const option of $('hours').options) {
+    option.textContent = (session.directDownloads ? '约 ' : '') + option.value + ' 小时'
+  }
   $('quota').textContent = session.email
     ? `今日已用 ${session.used}/${session.dailyUploads} 次 · 单次上限 ${(session.maxBytes / 1048576).toFixed(1)} MiB`
     : `单次上限 ${(session.maxBytes / 1048576).toFixed(1)} MiB`
@@ -220,17 +224,35 @@ async function publish() {
   status('链接已创建')
   await refresh().catch(() => {})
 }
+async function fetchCiphertext(id) {
+  const response = await request('/api/shares/' + id)
+  if (response.headers.get('content-type')?.startsWith('application/json')) {
+    const { ciphertextUrl, hours } = await response.json()
+    let object
+    try {
+      object = await fetch(ciphertextUrl, { credentials: 'omit', cache: 'no-store', redirect: 'error' })
+    } catch {
+      throw new Error('无法连接文件存储，请稍后重试')
+    }
+    if (object.status === 404) throw new Error('此分享已移除或已过期')
+    if (!object.ok) throw new Error('文件存储暂不可用，请稍后重试')
+    return { content: await object.arrayBuffer(), retention: `约保留 ${hours} 小时` }
+  }
+  const expiry = new Date(Number(response.headers.get('x-share-expires'))).toLocaleString()
+  return { content: await response.arrayBuffer(), retention: '有效至 ' + expiry }
+}
+
 async function receive(id) {
   $('receive').hidden = false
   try {
     const fragment = location.hash.slice(1)
     if (!/^[a-f0-9]{64}$/.test(fragment)) throw new Error('链接缺少解密密钥')
     if (!crypto.subtle) throw new Error('请通过 HTTPS 打开此页面')
-    const response = await request('/api/shares/' + id)
-    const { metadata, content } = await decrypt(await response.arrayBuffer(), fragment)
+    const ciphertext = await fetchCiphertext(id)
+    const { metadata, content } = await decrypt(ciphertext.content, fragment)
     const name = typeof metadata.name === 'string' ? metadata.name : 'download'
     $('title').textContent = name
-    $('expiry').textContent = '有效至 ' + new Date(Number(response.headers.get('x-share-expires'))).toLocaleString()
+    $('expiry').textContent = ciphertext.retention
     $('download').hidden = false
     $('download').onclick = () => {
       const url = URL.createObjectURL(new Blob([content], { type: 'application/octet-stream' }))

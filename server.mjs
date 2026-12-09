@@ -13,6 +13,13 @@ const origin = new URL(env.APP_ORIGIN)
 if (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && origin.hostname === 'localhost')) {
   throw new Error('APP_ORIGIN must use HTTPS or localhost')
 }
+const publicR2 = env.R2_PUBLIC_ORIGIN ? new URL(env.R2_PUBLIC_ORIGIN) : null
+if (publicR2 && (publicR2.protocol !== 'https:' || !/^[a-z0-9.-]+$/.test(publicR2.hostname) ||
+    publicR2.username || publicR2.password || publicR2.pathname !== '/' || publicR2.search || publicR2.hash)) {
+  throw new Error('R2_PUBLIC_ORIGIN must be an HTTPS origin, without a path')
+}
+const contentSecurityPolicy = "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" +
+  (publicR2 ? `; connect-src 'self' ${publicR2.origin}` : '')
 function positiveInteger(value, fallback, max) {
   const number = Number(value ?? fallback)
   if (!Number.isSafeInteger(number) || number < 1 || number > max) throw new Error('Invalid numeric configuration')
@@ -168,6 +175,7 @@ async function upload(req, res, url) {
   try {
     await s3.send(new PutObjectCommand({
       Bucket: env.R2_BUCKET, Key: `${hours}h/${id}`, Body: ciphertext, ContentType: 'application/octet-stream',
+      CacheControl: 'no-store',
     }), { abortSignal: AbortSignal.timeout(30000) })
     db.prepare('UPDATE shares SET ready = 1 WHERE id = ?').run(id)
   } catch {
@@ -329,11 +337,13 @@ const pairingRoutes = new Map([
 async function download(res, id) {
   const share = db.prepare('SELECT * FROM shares WHERE id = ? AND ready = 1').get(id)
   if (!share) throw fail(404, '找不到此分享')
+  const key = `${share.hours}h/${id}`
+  if (publicR2) return json(res, 200, { ciphertextUrl: new URL(key, publicR2).href, hours: share.hours })
   if (share.expires <= Date.now()) throw fail(410, '此分享已过期')
   let object
   try {
     object = await s3.send(new GetObjectCommand({
-      Bucket: env.R2_BUCKET, Key: `${share.hours}h/${id}`,
+      Bucket: env.R2_BUCKET, Key: key,
     }), { abortSignal: AbortSignal.timeout(30000) })
   } catch (error) {
     if (error.name === 'NoSuchKey') throw fail(404, '找不到此分享')
@@ -362,7 +372,7 @@ createServer({ requestTimeout: 45000 }, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   res.setHeader('Referrer-Policy', 'no-referrer')
   res.setHeader('X-Content-Type-Options', 'nosniff')
-  res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+  res.setHeader('Content-Security-Policy', contentSecurityPolicy)
   try {
     const url = new URL(req.url, origin)
     const path = url.pathname
@@ -376,7 +386,7 @@ createServer({ requestTimeout: 45000 }, async (req, res) => {
       if (path === '/healthz') return json(res, 200, { ok: true })
       if (path === '/api/session') {
         const email = user(req)
-        return json(res, 200, { email: email || null, maxBytes, dailyUploads, used: email ? usage(email, Date.now()) : 0 })
+        return json(res, 200, { email: email || null, maxBytes, dailyUploads, directDownloads: Boolean(publicR2), used: email ? usage(email, Date.now()) : 0 })
       }
       const share = path.match(/^\/api\/shares\/([a-f0-9]{32})$/)
       if (share) return await download(res, share[1])
