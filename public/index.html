@@ -12,15 +12,15 @@
     <header><a href="/">Pinbox</a><button id="logout" class="quiet" hidden>退出</button></header>
     <nav id="home-nav" class="switch" aria-label="分享或取件" hidden>
       <button type="button" id="show-create" aria-pressed="true">创建分享</button>
-      <button type="button" id="show-pickup" aria-pressed="false">凭码取件</button>
+      <button type="button" id="show-pickup" aria-pressed="false">接收分享</button>
     </nav>
     <section id="pickup" hidden>
-      <h1>凭码取件</h1>
+      <h1>接收分享</h1>
       <form id="pickup-form" method="post">
-        <label for="pickup-input">8 位取件码</label>
+        <label for="pickup-input">6 位数字分享码</label>
         <div class="actions">
-          <input id="pickup-input" placeholder="ABCD EFGH" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
-          <button id="redeem" class="primary">打开分享</button>
+          <input id="pickup-input" type="text" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" required>
+          <button id="redeem" class="primary">接收</button>
         </div>
       </form>
     </section>
@@ -58,10 +58,11 @@
       <div id="result" hidden>
         <label for="link">分享链接</label>
         <div class="actions"><input id="link" readonly><button id="copy-link" type="button">复制链接</button></div>
-        <div class="actions"><button id="create-code" type="button">生成 8 位取件码</button></div>
+        <div class="actions"><button id="create-code" type="button">创建分享码</button></div>
         <div id="code-result" hidden>
-          <label for="pickup-code">取件码</label>
-          <div class="actions"><input id="pickup-code" readonly><button id="copy-code" type="button">复制取件码</button></div>
+          <output id="pickup-code" class="pairing-code" aria-label="6 位数字分享码"></output>
+          <p id="pairing-state" role="status"></p>
+          <button id="cancel-pairing" type="button">取消分享码</button>
         </div>
       </div>
     </section>

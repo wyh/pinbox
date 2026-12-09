@@ -28,3 +28,4 @@ textarea { display: block; width: 100%; resize: vertical; }
 #login .actions { margin: 6px 0 14px; }
 .muted { color: #51635a; font-size: 14px; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f2f5ef; padding: 16px; border-radius: 8px; max-height: 65vh; overflow: auto; }
+.pairing-code { display: block; margin-top: 14px; font-size: 2rem; font-variant-numeric: tabular-nums; letter-spacing: .18em; font-weight: 700; }

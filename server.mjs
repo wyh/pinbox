@@ -1,5 +1,5 @@
 import { createServer } from 'node:http'
-import { createHmac, randomBytes, randomInt, timingSafeEqual, createHash } from 'node:crypto'
+import { createHmac, randomBytes, randomInt, timingSafeEqual, createHash, createPublicKey } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream/promises'
@@ -31,11 +31,18 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, email TEXT, expires INTEGER);
   CREATE TABLE IF NOT EXISTS shares (id TEXT PRIMARY KEY, email TEXT, created INTEGER, expires INTEGER, hours INTEGER, ready INTEGER DEFAULT 0);
   CREATE INDEX IF NOT EXISTS shares_email_created ON shares(email, created);
-  CREATE TABLE IF NOT EXISTS pickup_codes (
-    lookup TEXT PRIMARY KEY,
-    share_id TEXT NOT NULL UNIQUE REFERENCES shares(id) ON DELETE CASCADE,
-    wrapped_key TEXT NOT NULL
+  CREATE TABLE IF NOT EXISTS pairings (
+    code_digest TEXT UNIQUE,
+    sender_digest TEXT PRIMARY KEY,
+    share_id TEXT NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
+    receiver_digest TEXT UNIQUE,
+    receiver_key TEXT,
+    ciphertext TEXT,
+    delivered INTEGER NOT NULL DEFAULT 0,
+    expires INTEGER NOT NULL,
+    sender_until INTEGER NOT NULL
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS pairing_pending_share ON pairings(share_id) WHERE delivered = 0;
 `)
 db.prepare("INSERT OR IGNORE INTO settings VALUES ('otp-key', ?)").run(randomBytes(32).toString('hex'))
 const otpKey = db.prepare("SELECT value FROM settings WHERE name = 'otp-key'").get().value
@@ -169,59 +176,156 @@ async function upload(req, res, url) {
   }
   json(res, 201, { id, expires })
 }
-async function pickupInput(req) {
+const pairingCodeLifetime = 60000
+const pairingDeliveryLifetime = 5 * 60000
+const pairingHeartbeat = 10000
+const digestPattern = /^[a-f0-9]{64}$/
+const pairingCodeDigest = code => createHmac('sha256', otpKey).update('pairing:' + code).digest('hex')
+const pairingToken = () => randomBytes(32).toString('hex')
+const expiredPairing = () => fail(410, '分享码已失效，请在发送端重新创建')
+const deleteExpiredPairings = db.prepare('DELETE FROM pairings WHERE expires <= ? OR (delivered = 0 AND sender_until <= ?)')
+function cleanPairings() {
+  const now = Date.now()
+  deleteExpiredPairings.run(now, now)
+}
+
+async function pairingInput(req) {
   try {
-    return JSON.parse(await body(req, 512))
+    return JSON.parse(await body(req, 2048)) ?? {}
   } catch (error) {
     if (error.status) throw error
-    throw fail(400, '取件码请求无效')
+    throw fail(400, '配对请求无效')
   }
 }
-const lookupPattern = /^[a-f0-9]{64}$/
-async function createPickup(req, res, id) {
+function tokenDigest(token) {
+  if (typeof token !== 'string' || !digestPattern.test(token)) throw fail(400, '配对凭据无效')
+  return hash(token)
+}
+async function createPairing(req, res) {
   const email = user(req)
   if (!email) throw fail(401, '请先登录')
-  const { lookup, wrappedKey } = (await pickupInput(req)) ?? {}
-  if (typeof lookup !== 'string' || !lookupPattern.test(lookup) ||
-      typeof wrappedKey !== 'string' || !/^[a-f0-9]{120}$/.test(wrappedKey)) {
-    throw fail(400, '取件码请求无效')
-  }
+  const { id } = await pairingInput(req)
+  if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw fail(400, '分享编号无效')
+  const now = Date.now()
   const share = db.prepare('SELECT expires FROM shares WHERE id = ? AND email = ? AND ready = 1').get(id, email)
   if (!share) throw fail(404, '找不到此分享')
-  if (share.expires <= Date.now()) throw fail(410, '此分享已过期')
-  const result = db.prepare('INSERT OR IGNORE INTO pickup_codes VALUES (?, ?, ?)').run(hash(lookup), id, wrappedKey)
-  if (!result.changes) {
-    const existing = db.prepare('SELECT lookup, wrapped_key FROM pickup_codes WHERE share_id = ?').get(id)
-    if (existing?.lookup === hash(lookup) && existing.wrapped_key === wrappedKey) return json(res, 200, { ok: true })
-    if (existing) throw fail(409, '此分享已有取件码')
-    return json(res, 409, { error: '请重新生成取件码', retry: true })
+  if (share.expires <= now) throw fail(410, '此分享已过期')
+  cleanPairings()
+  db.prepare('DELETE FROM pairings WHERE share_id = ? AND delivered = 0').run(id)
+  const token = pairingToken()
+  const insert = db.prepare('INSERT OR IGNORE INTO pairings (code_digest, sender_digest, share_id, expires, sender_until) VALUES (?, ?, ?, ?, ?)')
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const code = String(randomInt(1000000)).padStart(6, '0')
+    if (insert.run(pairingCodeDigest(code), hash(token), id, now + pairingCodeLifetime, now + pairingHeartbeat).changes) {
+      return json(res, 201, { code, token })
+    }
   }
-  json(res, 201, { ok: true })
+  throw fail(503, '暂时无法创建分享码，请重试')
 }
-const lookupCounts = new Map()
-let lookupMinute = -1
-let totalLookups = 0
-async function redeemPickup(req, res) {
+
+const joinCounts = new Map()
+let joinMinute = -1
+let totalJoins = 0
+function limitPairingJoin(req) {
   const minute = Math.floor(Date.now() / 60000)
-  if (minute !== lookupMinute) {
-    lookupMinute = minute
-    lookupCounts.clear()
-    totalLookups = 0
+  if (minute !== joinMinute) {
+    joinMinute = minute
+    joinCounts.clear()
+    totalJoins = 0
   }
   const ip = ipAddress(req)
-  const count = lookupCounts.get(ip) ?? 0
-  if (totalLookups >= 300 || count >= 20) throw fail(429, '查询过于频繁，请稍后重试')
-  totalLookups++
-  lookupCounts.set(ip, count + 1)
-  const { lookup } = (await pickupInput(req)) ?? {}
-  if (typeof lookup !== 'string' || !lookupPattern.test(lookup)) throw fail(400, '取件码请求无效')
-  const result = db.prepare(`
-    SELECT s.id, p.wrapped_key AS wrappedKey FROM pickup_codes p
-    JOIN shares s ON s.id = p.share_id WHERE p.lookup = ? AND s.ready = 1 AND s.expires > ?
-  `).get(hash(lookup), Date.now())
-  if (!result) throw fail(404, '取件码无效或已过期')
-  json(res, 200, result)
+  const count = joinCounts.get(ip) ?? 0
+  if (totalJoins >= 100 || count >= 10) throw fail(429, '尝试过于频繁，请稍后重试')
+  totalJoins++
+  joinCounts.set(ip, count + 1)
 }
+function validReceiverKey(value) {
+  if (typeof value !== 'string' || !/^[a-f0-9]{588}$/.test(value)) return false
+  try {
+    const key = createPublicKey({ key: Buffer.from(value, 'hex'), type: 'spki', format: 'der' })
+    return key.asymmetricKeyType === 'rsa' && key.asymmetricKeyDetails.modulusLength === 2048 &&
+      key.asymmetricKeyDetails.publicExponent === 65537n
+  } catch {
+    return false
+  }
+}
+async function joinPairing(req, res) {
+  limitPairingJoin(req)
+  const { code, publicKey, token } = await pairingInput(req)
+  if (typeof code !== 'string' || !/^\d{6}$/.test(code) || !validReceiverKey(publicKey)) {
+    throw fail(400, '配对请求无效')
+  }
+  const digest = tokenDigest(token)
+  const now = Date.now()
+  const codeDigest = pairingCodeDigest(code)
+  const result = db.prepare(`
+    UPDATE OR IGNORE pairings SET receiver_digest = ?, receiver_key = ?, expires = ?, code_digest = NULL
+    WHERE code_digest = ? AND expires > ? AND sender_until > ?
+  `).run(digest, publicKey, now + pairingDeliveryLifetime, codeDigest, now, now)
+  if (!result.changes) {
+    const retry = db.prepare(`
+      SELECT 1 FROM pairings WHERE receiver_digest = ? AND receiver_key = ? AND expires > ?
+      AND (sender_until > ? OR delivered = 1)
+    `).get(digest, publicKey, now, now)
+    if (!retry) throw expiredPairing()
+  }
+  json(res, 200, { ok: true })
+}
+async function pollSender(req, res) {
+  const { token } = await pairingInput(req)
+  const now = Date.now()
+  const row = db.prepare(`
+    UPDATE pairings SET sender_until = ? WHERE sender_digest = ? AND expires > ?
+    AND (sender_until > ? OR delivered = 1) RETURNING receiver_key, delivered
+  `).get(now + pairingHeartbeat, tokenDigest(token), now, now)
+  if (!row) throw expiredPairing()
+  json(res, 200, { publicKey: row.receiver_key, delivered: row.delivered === 1 })
+}
+async function deliverPairing(req, res) {
+  const { token, ciphertext } = await pairingInput(req)
+  if (typeof ciphertext !== 'string' || !/^[a-f0-9]{512}$/.test(ciphertext)) throw fail(400, '投递内容无效')
+  const now = Date.now()
+  const result = db.prepare(`
+    UPDATE pairings SET ciphertext = ?, delivered = 1
+    WHERE sender_digest = ? AND receiver_digest IS NOT NULL AND expires > ?
+    AND sender_until > ? AND delivered = 0
+  `).run(ciphertext, tokenDigest(token), now, now)
+  if (!result.changes) {
+    const delivered = db.prepare('SELECT 1 FROM pairings WHERE sender_digest = ? AND expires > ? AND delivered = 1')
+    if (!delivered.get(tokenDigest(token), now)) throw expiredPairing()
+  }
+  json(res, 200, { ok: true })
+}
+async function pollReceiver(req, res) {
+  const { token } = await pairingInput(req)
+  const now = Date.now()
+  const row = db.prepare(`
+    SELECT ciphertext FROM pairings WHERE receiver_digest = ? AND expires > ?
+    AND (sender_until > ? OR delivered = 1)
+  `).get(tokenDigest(token), now, now)
+  if (!row) throw expiredPairing()
+  json(res, 200, row)
+}
+async function cancelPairing(req, res) {
+  const { token } = await pairingInput(req)
+  db.prepare('DELETE FROM pairings WHERE sender_digest = ? AND delivered = 0').run(tokenDigest(token))
+  json(res, 200, { ok: true })
+}
+async function acknowledgePairing(req, res) {
+  const { token } = await pairingInput(req)
+  // Leave the delivered state available for a sender retry, but clear the ciphertext.
+  db.prepare('UPDATE pairings SET ciphertext = NULL WHERE receiver_digest = ? AND delivered = 1').run(tokenDigest(token))
+  json(res, 200, { ok: true })
+}
+const pairingRoutes = new Map([
+  ['/api/pairing/create', createPairing],
+  ['/api/pairing/join', joinPairing],
+  ['/api/pairing/sender', pollSender],
+  ['/api/pairing/deliver', deliverPairing],
+  ['/api/pairing/receiver', pollReceiver],
+  ['/api/pairing/cancel', cancelPairing],
+  ['/api/pairing/ack', acknowledgePairing],
+])
 async function download(res, id) {
   const share = db.prepare('SELECT * FROM shares WHERE id = ? AND ready = 1').get(id)
   if (!share) throw fail(404, '找不到此分享')
@@ -251,6 +355,8 @@ function cleanup() {
 }
 cleanup()
 setInterval(cleanup, hour).unref()
+cleanPairings()
+setInterval(cleanPairings, 60000).unref()
 
 createServer({ requestTimeout: 45000 }, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
@@ -279,9 +385,8 @@ createServer({ requestTimeout: 45000 }, async (req, res) => {
       if (path === '/api/send-code') return await sendCode(req, res)
       if (path === '/api/verify-code') return await verifyCode(req, res)
       if (path === '/api/shares') return await upload(req, res, url)
-      if (path === '/api/pickup') return await redeemPickup(req, res)
-      const pickup = path.match(/^\/api\/shares\/([a-f0-9]{32})\/pickup$/)
-      if (pickup) return await createPickup(req, res, pickup[1])
+      const pairing = pairingRoutes.get(path)
+      if (pairing) return await pairing(req, res)
       if (path === '/api/logout') {
         const digest = sessionDigest(req)
         if (digest) db.prepare('DELETE FROM sessions WHERE digest = ?').run(digest)

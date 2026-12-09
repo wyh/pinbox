@@ -6,12 +6,13 @@ let session
 let mode = 'file'
 let file
 let currentShare
+let sender
 
 async function request(path, options) {
   const response = await fetch(path, options)
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
-    throw Object.assign(new Error(data.error || '请求失败，请稍后重试'), { retry: data.retry === true })
+    throw Object.assign(new Error(data.error || '请求失败，请稍后重试'), { status: response.status })
   }
   return response
 }
@@ -72,64 +73,119 @@ async function decrypt(body, fragment) {
     throw new Error('无法解密，请确认分享链接完整')
   }
 }
-const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 const fromHex = value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16))
+const pairingAlgorithm = { name: 'RSA-OAEP', hash: 'SHA-256' }
+const pause = () => new Promise(resolve => setTimeout(resolve, 2000))
 
-async function derivePickup(code) {
-  const password = await crypto.subtle.importKey('raw', encoder.encode(code), 'PBKDF2', false, ['deriveBits'])
-  const bits = new Uint8Array(await crypto.subtle.deriveBits({
-    name: 'PBKDF2',
-    hash: 'SHA-256',
-    salt: encoder.encode('Pinbox pickup v1:' + location.origin),
-    iterations: 600000,
-  }, password, 512))
-  const lookup = hex(bits.subarray(0, 32))
-  const key = await crypto.subtle.importKey('raw', bits.subarray(32), 'AES-GCM', false, ['encrypt', 'decrypt'])
-  return { lookup, key }
+async function pairingRequest(action, data) {
+  return (await request('/api/pairing/' + action, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+    signal: AbortSignal.timeout(5000),
+  })).json()
 }
-async function buildPickup(share) {
-  const code = Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => alphabet[byte & 31]).join('')
-  const { lookup, key } = await derivePickup(code)
-  const iv = crypto.getRandomValues(new Uint8Array(12))
-  const wrapped = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv, additionalData: encoder.encode(share.id) }, key, fromHex(share.fragment),
-  )
-  return { code, lookup, wrappedKey: hex(iv) + hex(new Uint8Array(wrapped)) }
+function closeSender() {
+  const active = sender
+  sender = undefined
+  if (!active?.token) return
+  const url = '/api/pairing/cancel'
+  const body = new Blob([JSON.stringify({ token: active.token })], { type: 'application/json' })
+  if (!navigator.sendBeacon(url, body)) void fetch(url, { method: 'POST', body, keepalive: true }).catch(() => {})
+}
+function showSenderState(message) {
+  $('code-result').hidden = !message
+  $('pairing-state').textContent = message
+  $('pickup-code').hidden = !sender?.token
+  $('cancel-pairing').hidden = !sender
 }
 async function createPickup() {
+  if (!crypto.subtle) throw new Error('请通过 HTTPS 打开此页面')
   const share = currentShare
-  for (let attempt = 0; attempt < 3; attempt++) {
-    share.pickup ??= await buildPickup(share)
-    const { code, lookup, wrappedKey } = share.pickup
-    try {
-      await post('/api/shares/' + share.id + '/pickup', { lookup, wrappedKey })
-      if (currentShare === share) {
-        $('pickup-code').value = code
-        $('code-result').hidden = false
-        $('create-code').hidden = true
-        status('取件码已生成')
-      }
+  const active = {}
+  sender = active
+  showSenderState('正在创建分享码')
+  try {
+    const { code, token } = await pairingRequest('create', { id: share.id })
+    active.token = token
+    if (sender !== active) {
+      await pairingRequest('cancel', { token }).catch(() => {})
       return
-    } catch (error) {
-      if (!error.retry) throw error
-      share.pickup = null
+    }
+    $('pickup-code').textContent = code
+    showSenderState('请保持此窗口打开。关闭后分享码失效。')
+    let ciphertext
+    const deadline = performance.now() + 360000
+    while (sender === active && performance.now() < deadline) {
+      try {
+        const { publicKey, delivered } = await pairingRequest('sender', { token })
+        if (sender !== active) return
+        if (publicKey && !delivered) {
+          if (!ciphertext) {
+            const key = await crypto.subtle.importKey('spki', fromHex(publicKey), pairingAlgorithm, false, ['encrypt'])
+            const link = encoder.encode('/s/' + share.id + '#' + share.fragment)
+            ciphertext = hex(new Uint8Array(await crypto.subtle.encrypt(pairingAlgorithm, key, link)))
+          }
+          if (sender !== active) return
+          await pairingRequest('deliver', { token, ciphertext })
+        }
+        if (publicKey || delivered) {
+          if (sender === active) {
+            sender = undefined
+            showSenderState('配对成功，链接已发送。现在可以关闭窗口。')
+          }
+          return
+        }
+      } catch (error) {
+        if (error.status && error.status < 500) throw error
+      }
+      await pause()
+    }
+    if (sender === active) throw new Error('分享码已失效，请重新创建')
+  } catch (error) {
+    if (sender === active) {
+      closeSender()
+      showSenderState(error.message)
     }
   }
-  throw new Error('暂时无法生成取件码，请重试')
 }
 async function redeemPickup() {
-  const code = $('pickup-input').value.toUpperCase().replace(/[\s-]/g, '')
-  if (code.length !== 8 || !Array.from(code).every(character => alphabet.includes(character))) {
-    throw new Error('请输入有效的 8 位取件码')
-  }
+  const code = $('pickup-input').value.trim()
+  if (!/^\d{6}$/.test(code)) throw new Error('请输入 6 位数字分享码')
   if (!crypto.subtle) throw new Error('请通过 HTTPS 打开此页面')
-  const { lookup, key } = await derivePickup(code)
-  const { id, wrappedKey } = await (await post('/api/pickup', { lookup })).json()
-  const wrapped = fromHex(wrappedKey)
-  const fragment = await crypto.subtle.decrypt({
-    name: 'AES-GCM', iv: wrapped.subarray(0, 12), additionalData: encoder.encode(id),
-  }, key, wrapped.subarray(12))
-  location.assign('/s/' + id + '#' + hex(new Uint8Array(fragment)))
+  const keys = await crypto.subtle.generateKey({
+    ...pairingAlgorithm, modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]),
+  }, false, ['encrypt', 'decrypt'])
+  const publicKey = hex(new Uint8Array(await crypto.subtle.exportKey('spki', keys.publicKey)))
+  const token = hex(crypto.getRandomValues(new Uint8Array(32)))
+  const join = { code, publicKey, token }
+  try {
+    await pairingRequest('join', join)
+  } catch (error) {
+    if (error.status && error.status < 500) throw error
+    // A lost response can be retried with the same receiver credentials.
+    await pairingRequest('join', join)
+  }
+  status('配对成功，正在接收链接…')
+  const deadline = performance.now() + 300000
+  while (performance.now() < deadline) {
+    let ciphertext
+    try {
+      ({ ciphertext } = await pairingRequest('receiver', { token }))
+    } catch (error) {
+      if (error.status && error.status < 500) throw error
+    }
+    if (ciphertext) {
+      const plaintext = await crypto.subtle.decrypt(pairingAlgorithm, keys.privateKey, fromHex(ciphertext))
+      const link = decoder.decode(plaintext)
+      if (!/^\/s\/[a-f0-9]{32}#[a-f0-9]{64}$/.test(link)) throw new Error('收到的分享链接无效')
+      await pairingRequest('ack', { token }).catch(() => {})
+      location.assign(link)
+      return
+    }
+    await pause()
+  }
+  throw new Error('配对已超时，请在发送端重新创建分享码')
 }
 async function publish() {
   if (!session) await refresh()
@@ -155,10 +211,9 @@ async function publish() {
     throw error
   }
   const { id } = await response.json()
+  closeSender()
   currentShare = { id, fragment }
-  $('code-result').hidden = true
-  $('pickup-code').value = ''
-  $('create-code').hidden = false
+  showSenderState('')
   $('link').value = `${location.origin}/s/${id}#${fragment}`
   $('result').hidden = false
   $('link').select()
@@ -220,10 +275,14 @@ if (id) {
     void run($('redeem'), redeemPickup)
   }
   $('create-code').onclick = () => run($('create-code'), createPickup)
-  $('copy-code').onclick = () => run($('copy-code'), async () => {
-    $('pickup-code').select()
-    await navigator.clipboard.writeText($('pickup-code').value)
-    status('取件码已复制')
+  $('cancel-pairing').onclick = () => {
+    closeSender()
+    showSenderState('分享码已取消')
+  }
+  addEventListener('pagehide', () => {
+    if (!sender) return
+    closeSender()
+    showSenderState('分享码已失效，请重新创建')
   })
   $('file-tab').onclick = () => setMode('file')
   $('text-tab').onclick = () => setMode('text')
