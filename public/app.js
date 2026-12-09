@@ -14,6 +14,86 @@ let cooldownTimer = null
 let cooldownUntil = 0
 let lastSentEmail = ''
 let dragDepth = 0
+let fileThumbUrl = null
+let receivePreviewUrl = null
+
+const IMAGE_MIMES = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+}
+const VIDEO_MIMES = {
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  ogv: 'video/ogg',
+}
+const AUDIO_MIMES = {
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
+  opus: 'audio/ogg',
+}
+const TEXT_EXTS = new Set([
+  'txt', 'md', 'markdown', 'json', 'yaml', 'yml', 'toml', 'xml', 'csv', 'tsv',
+  'log', 'ini', 'conf', 'cfg', 'env', 'sh', 'bash', 'zsh', 'js', 'mjs', 'cjs',
+  'ts', 'tsx', 'jsx', 'py', 'go', 'rs', 'rb', 'php', 'java', 'kt', 'swift',
+  'c', 'h', 'cpp', 'hpp', 'cs', 'css', 'scss', 'less', 'html', 'htm', 'sql',
+  'graphql', 'diff', 'patch', 'tex', 'bib', 'r', 'lua', 'vim', 'properties',
+])
+const TEXT_NAMES = new Set(['readme', 'license', 'dockerfile', 'makefile', 'caddyfile', 'procfile'])
+
+function detectPreview(name, isTextFlag, mime) {
+  if (isTextFlag === true) return { kind: 'text', mime: 'text/plain; charset=utf-8' }
+  const cleanName = typeof name === 'string' ? name.trim() : ''
+  const base = cleanName.split(/[\\/]/).pop().toLowerCase()
+  const dot = base.lastIndexOf('.')
+  const ext = dot > 0 ? base.slice(dot + 1) : ''
+  const safeMime = typeof mime === 'string' ? mime.split(';')[0].trim().toLowerCase() : ''
+
+  if (IMAGE_MIMES[ext] || /^image\/(png|jpe?g|gif|webp|avif|bmp|x-icon)$/.test(safeMime)) {
+    return { kind: 'image', mime: IMAGE_MIMES[ext] || safeMime }
+  }
+  if (VIDEO_MIMES[ext] || /^video\/(mp4|webm|quicktime|ogg)$/.test(safeMime)) {
+    return { kind: 'video', mime: VIDEO_MIMES[ext] || safeMime }
+  }
+  if (AUDIO_MIMES[ext] || /^audio\/(mpeg|wav|ogg|mp4|aac|flac|webm|opus)$/.test(safeMime)) {
+    return { kind: 'audio', mime: AUDIO_MIMES[ext] || safeMime }
+  }
+  if (TEXT_EXTS.has(ext) || TEXT_NAMES.has(base) ||
+      safeMime.startsWith('text/') || safeMime === 'application/json' ||
+      safeMime === 'application/xml' || safeMime === 'application/javascript') {
+    return { kind: 'text', mime: 'text/plain; charset=utf-8' }
+  }
+  return { kind: 'none', mime: 'application/octet-stream' }
+}
+
+function looksLikeText(buffer) {
+  const view = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 8192))
+  for (let i = 0; i < view.length; i++) {
+    if (view[i] === 0) return false
+  }
+  return true
+}
+
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return ''
+  const total = Math.round(seconds)
+  const hrs = Math.floor(total / 3600)
+  const mins = Math.floor((total % 3600) / 60)
+  const secs = total % 60
+  const pad = n => String(n).padStart(2, '0')
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`
+}
 
 // Theme management
 function initTheme() {
@@ -97,8 +177,9 @@ const fromHex = value => Uint8Array.from(value.match(/../g), byte => parseInt(by
 const pairingAlgorithm = { name: 'RSA-OAEP', hash: 'SHA-256' }
 const pause = () => new Promise(resolve => setTimeout(resolve, 2000))
 
-async function encrypt(content, name, text) {
-  const metadata = encoder.encode(JSON.stringify({ name, text }))
+async function encrypt(content, name, text, mime) {
+  const payload = mime ? { name, text, mime } : { name, text }
+  const metadata = encoder.encode(JSON.stringify(payload))
   const plaintext = new Uint8Array(4 + metadata.length + content.byteLength)
   new DataView(plaintext.buffer).setUint32(0, metadata.length)
   plaintext.set(metadata, 4)
@@ -394,6 +475,16 @@ function setHours(hours) {
 
 function setFile(value) {
   file = value || null
+  if (fileThumbUrl) {
+    URL.revokeObjectURL(fileThumbUrl)
+    fileThumbUrl = null
+  }
+  const thumb = $('file-thumb')
+  const extBadge = $('file-ext')
+  thumb.hidden = true
+  thumb.removeAttribute('src')
+  extBadge.hidden = false
+
   const drop = $('drop')
   const hasFile = Boolean(file)
   $('drop-empty').hidden = hasFile
@@ -403,7 +494,7 @@ function setFile(value) {
   setAlert('create-error', '')
 
   if (file) {
-    $('file-ext').textContent = fileExtLabel(file.name)
+    extBadge.textContent = fileExtLabel(file.name)
     $('file-name').textContent = file.name
     const sizeEl = $('file-size')
     const overLimit = session && file.size > session.maxBytes
@@ -417,6 +508,23 @@ function setFile(value) {
       drop.classList.add('is-invalid')
     } else {
       sizeEl.textContent = `${formatBytes(file.size)} · 将在本地加密`
+    }
+
+    if (!isEmpty && detectPreview(file.name, false, file.type).kind === 'image') {
+      const url = URL.createObjectURL(file)
+      fileThumbUrl = url
+      thumb.alt = file.name
+      thumb.onload = () => {
+        if (fileThumbUrl !== url) return
+        extBadge.hidden = true
+        thumb.hidden = false
+      }
+      thumb.onerror = () => {
+        if (fileThumbUrl !== url) return
+        thumb.hidden = true
+        extBadge.hidden = false
+      }
+      thumb.src = url
     }
   }
   updateComposerValidation()
@@ -518,7 +626,8 @@ async function publish() {
   try {
     label.textContent = '正在本地加密…'
     const displayName = isText ? 'paste.txt' : value.name
-    const { body, fragment } = await encrypt(isText ? value : await value.arrayBuffer(), displayName, isText)
+    const mimeType = isText ? 'text/plain' : (value.type || '')
+    const { body, fragment } = await encrypt(isText ? value : await value.arrayBuffer(), displayName, isText, mimeType)
 
     label.textContent = '正在安全上传…'
     let response
@@ -608,7 +717,74 @@ async function receive(id) {
       setTimeout(() => URL.revokeObjectURL(url), 30000)
     }
 
-    if ((metadata.text === true || /\.txt$/i.test(name)) && content.byteLength <= 2 * 1048576) {
+    const preview = detectPreview(name, metadata.text, metadata.mime)
+    if (preview.kind === 'image' || preview.kind === 'video' || preview.kind === 'audio') {
+      const url = URL.createObjectURL(new Blob([content], { type: preview.mime }))
+      receivePreviewUrl = url
+      const mediaWrap = $('media-wrap')
+      const mediaStage = $('media-stage')
+      const mediaStats = $('media-stats')
+      mediaStage.classList.remove('media-stage-video', 'media-stage-audio')
+      mediaStats.textContent = ''
+      $('open-lightbox').hidden = true
+
+      if (preview.kind === 'image') {
+        $('media-label').textContent = '图片预览'
+        const img = $('preview-image')
+        img.alt = name
+        const openLightbox = () => {
+          $('lightbox-image').src = url
+          $('lightbox-image').alt = name
+          $('lightbox').hidden = false
+        }
+        const closeLightbox = () => { $('lightbox').hidden = true }
+        img.onload = () => {
+          mediaStats.textContent = `${img.naturalWidth} × ${img.naturalHeight}`
+          $('open-lightbox').hidden = false
+        }
+        img.onerror = () => { mediaWrap.hidden = true }
+        img.onclick = openLightbox
+        $('open-lightbox').onclick = openLightbox
+        $('lightbox-close').onclick = closeLightbox
+        $('lightbox').onclick = event => { if (event.target === $('lightbox')) closeLightbox() }
+        document.addEventListener('keydown', event => { if (event.key === 'Escape') closeLightbox() })
+        img.src = url
+        img.hidden = false
+        mediaWrap.hidden = false
+      } else if (preview.kind === 'video') {
+        $('media-label').textContent = '视频预览'
+        mediaStage.classList.add('media-stage-video')
+        const video = $('preview-video')
+        video.onloadedmetadata = () => {
+          const parts = []
+          if (video.videoWidth && video.videoHeight) parts.push(`${video.videoWidth} × ${video.videoHeight}`)
+          const dur = formatDuration(video.duration)
+          if (dur) parts.push(dur)
+          mediaStats.textContent = parts.join(' · ')
+        }
+        video.onerror = () => { mediaWrap.hidden = true }
+        video.src = url
+        video.hidden = false
+        mediaWrap.hidden = false
+      } else if (preview.kind === 'audio') {
+        $('media-label').textContent = '音频预览'
+        mediaStage.classList.add('media-stage-audio')
+        const audio = $('preview-audio')
+        audio.onloadedmetadata = () => {
+          mediaStats.textContent = formatDuration(audio.duration)
+        }
+        audio.onerror = () => { mediaWrap.hidden = true }
+        audio.src = url
+        audio.hidden = false
+        mediaWrap.hidden = false
+      }
+      addEventListener('pagehide', () => {
+        if (receivePreviewUrl) {
+          URL.revokeObjectURL(receivePreviewUrl)
+          receivePreviewUrl = null
+        }
+      })
+    } else if (preview.kind === 'text' && content.byteLength <= 2 * 1048576 && looksLikeText(content)) {
       const textContent = decoder.decode(content)
       const lines = textContent ? textContent.split('\n').length : 0
       $('preview').textContent = textContent

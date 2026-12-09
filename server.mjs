@@ -18,7 +18,7 @@ if (publicR2 && (publicR2.protocol !== 'https:' || !/^[a-z0-9.-]+$/.test(publicR
     publicR2.username || publicR2.password || publicR2.pathname !== '/' || publicR2.search || publicR2.hash)) {
   throw new Error('R2_PUBLIC_ORIGIN must be an HTTPS origin, without a path')
 }
-const contentSecurityPolicy = "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" +
+const contentSecurityPolicy = "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" +
   (publicR2 ? `; connect-src 'self' ${publicR2.origin}` : '')
 function positiveInteger(value, fallback, max) {
   const number = Number(value ?? fallback)
