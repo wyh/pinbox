@@ -1,21 +1,27 @@
-# 临时分享
+# Pinbox
 
-在浏览器中加密文件或文本，生成有效期为 24 或 48 小时的链接。发件人使用邮箱验证码登录，收件人打开链接即可读取或下载。
+在浏览器中加密文件或文本，生成有效期为 24 或 48 小时的链接。发件人使用邮箱验证码登录，收件人打开链接即可读取或下载。创建分享后可选生成 8 位取件码，收件人也可以在首页点「凭码取件」并输入代码。
 
 ## Docker 部署
 
-    mkdir temporary-share && cd temporary-share
-    curl -fsSLO https://raw.githubusercontent.com/wyh/temporary-share/main/run.sh
-    curl -fsSL https://raw.githubusercontent.com/wyh/temporary-share/main/.env.example -o .env
+    mkdir pinbox && cd pinbox
+    curl -fsSLO https://raw.githubusercontent.com/wyh/pinbox/main/run.sh
+    curl -fsSL https://raw.githubusercontent.com/wyh/pinbox/main/.env.example -o .env
     chmod 600 .env
 
 1. 在 Cloudflare 创建私有 R2 桶，生成只对该桶有对象读写权限的凭据。在桶的生命周期设置里添加两条删除规则，前缀 24h/ 保留 1 天，前缀 48h/ 保留 2 天。应用在链接到期时停止提供对象，R2 随后清理密文。
 2. 在 Resend 验证发件域名，创建仅用于发信的 API key。在 .env 填好 R2 信息、Resend 信息和对外 HTTPS 地址 APP_ORIGIN。
 3. 执行 sh run.sh。将 HTTPS 反向代理指向 127.0.0.1:8080。本地可用 APP_ORIGIN=http://localhost:8080 测试。
 
-脚本默认拉取 ghcr.io/wyh/temporary-share:latest，将 SQLite 保存在 temporary-share-data Docker 数据卷，再次执行可更新镜像。HOST_PORT、CONTAINER_NAME、DATA_VOLUME 和 IMAGE 可通过 shell 环境变量调整。
+脚本默认拉取 ghcr.io/wyh/pinbox:latest，将 SQLite 保存在 pinbox-data Docker 数据卷，再次执行可更新镜像。HOST_PORT、CONTAINER_NAME、DATA_VOLUME 和 IMAGE 可通过 shell 环境变量调整。
 
 配置 TRUST_PROXY=1 前，确认反向代理会在 X-Forwarded-For 末尾追加真实连接 IP。默认按服务收到的连接地址限频。代理在单独容器中时，可用 BIND_ADDRESS 调整监听地址，并在网络层限制源站访问。
+
+## 取件码
+
+取件码由浏览器随机生成，使用 8 个易辨认的大写字母和数字，随分享一起过期。服务端只保存查找摘要和经浏览器加密包装的分享密钥。短码的随机空间为 40 位，低于完整链接的随机密钥。敏感内容可只分享完整链接。查询默认每个 IP 每分钟 20 次、全站每分钟 300 次。
+
+从 temporary-share 升级时，run.sh 会识别旧容器及数据卷并继续使用，原有链接可继续访问。使用自定义容器名或卷的部署，继续指定相同的环境变量。
 
 ## 默认限制
 

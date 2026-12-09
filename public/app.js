@@ -5,12 +5,13 @@ const decoder = new TextDecoder()
 let session
 let mode = 'file'
 let file
+let currentShare
 
 async function request(path, options) {
   const response = await fetch(path, options)
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
-    throw new Error(data.error || '请求失败，请稍后重试')
+    throw Object.assign(new Error(data.error || '请求失败，请稍后重试'), { retry: data.retry === true })
   }
   return response
 }
@@ -71,6 +72,65 @@ async function decrypt(body, fragment) {
     throw new Error('无法解密，请确认分享链接完整')
   }
 }
+const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
+const fromHex = value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16))
+
+async function derivePickup(code) {
+  const password = await crypto.subtle.importKey('raw', encoder.encode(code), 'PBKDF2', false, ['deriveBits'])
+  const bits = new Uint8Array(await crypto.subtle.deriveBits({
+    name: 'PBKDF2',
+    hash: 'SHA-256',
+    salt: encoder.encode('Pinbox pickup v1:' + location.origin),
+    iterations: 600000,
+  }, password, 512))
+  const lookup = hex(bits.subarray(0, 32))
+  const key = await crypto.subtle.importKey('raw', bits.subarray(32), 'AES-GCM', false, ['encrypt', 'decrypt'])
+  return { lookup, key }
+}
+async function buildPickup(share) {
+  const code = Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => alphabet[byte & 31]).join('')
+  const { lookup, key } = await derivePickup(code)
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const wrapped = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: encoder.encode(share.id) }, key, fromHex(share.fragment),
+  )
+  return { code, lookup, wrappedKey: hex(iv) + hex(new Uint8Array(wrapped)) }
+}
+async function createPickup() {
+  const share = currentShare
+  for (let attempt = 0; attempt < 3; attempt++) {
+    share.pickup ??= await buildPickup(share)
+    const { code, lookup, wrappedKey } = share.pickup
+    try {
+      await post('/api/shares/' + share.id + '/pickup', { lookup, wrappedKey })
+      if (currentShare === share) {
+        $('pickup-code').value = code
+        $('code-result').hidden = false
+        $('create-code').hidden = true
+        status('取件码已生成')
+      }
+      return
+    } catch (error) {
+      if (!error.retry) throw error
+      share.pickup = null
+    }
+  }
+  throw new Error('暂时无法生成取件码，请重试')
+}
+async function redeemPickup() {
+  const code = $('pickup-input').value.toUpperCase().replace(/[\s-]/g, '')
+  if (code.length !== 8 || !Array.from(code).every(character => alphabet.includes(character))) {
+    throw new Error('请输入有效的 8 位取件码')
+  }
+  if (!crypto.subtle) throw new Error('请通过 HTTPS 打开此页面')
+  const { lookup, key } = await derivePickup(code)
+  const { id, wrappedKey } = await (await post('/api/pickup', { lookup })).json()
+  const wrapped = fromHex(wrappedKey)
+  const fragment = await crypto.subtle.decrypt({
+    name: 'AES-GCM', iv: wrapped.subarray(0, 12), additionalData: encoder.encode(id),
+  }, key, wrapped.subarray(12))
+  location.assign('/s/' + id + '#' + hex(new Uint8Array(fragment)))
+}
 async function publish() {
   if (!session) await refresh()
   const text = mode === 'text'
@@ -95,6 +155,10 @@ async function publish() {
     throw error
   }
   const { id } = await response.json()
+  currentShare = { id, fragment }
+  $('code-result').hidden = true
+  $('pickup-code').value = ''
+  $('create-code').hidden = false
   $('link').value = `${location.origin}/s/${id}#${fragment}`
   $('result').hidden = false
   $('link').select()
@@ -139,7 +203,28 @@ const id = location.pathname.match(/^\/s\/([a-f0-9]{32})$/)?.[1]
 if (id) {
   await receive(id)
 } else {
-  $('create').hidden = false
+  $('home-nav').hidden = false
+  const showHome = pickup => {
+    $('create').hidden = pickup
+    $('pickup').hidden = !pickup
+    $('show-create').setAttribute('aria-pressed', String(!pickup))
+    $('show-pickup').setAttribute('aria-pressed', String(pickup))
+    status('')
+    if (pickup) $('pickup-input').focus()
+  }
+  showHome(new URLSearchParams(location.search).has('pickup'))
+  $('show-create').onclick = () => showHome(false)
+  $('show-pickup').onclick = () => showHome(true)
+  $('pickup-form').onsubmit = event => {
+    event.preventDefault()
+    void run($('redeem'), redeemPickup)
+  }
+  $('create-code').onclick = () => run($('create-code'), createPickup)
+  $('copy-code').onclick = () => run($('copy-code'), async () => {
+    $('pickup-code').select()
+    await navigator.clipboard.writeText($('pickup-code').value)
+    status('取件码已复制')
+  })
   $('file-tab').onclick = () => setMode('file')
   $('text-tab').onclick = () => setMode('text')
   $('file').onchange = () => setFile($('file').files[0])

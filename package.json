@@ -1,5 +1,5 @@
 {
-  "name": "temporary-share",
+  "name": "pinbox",
   "version": "1.0.0",
   "description": "Self-hosted encrypted temporary file and text sharing",
   "scripts": {

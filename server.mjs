@@ -31,6 +31,11 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, email TEXT, expires INTEGER);
   CREATE TABLE IF NOT EXISTS shares (id TEXT PRIMARY KEY, email TEXT, created INTEGER, expires INTEGER, hours INTEGER, ready INTEGER DEFAULT 0);
   CREATE INDEX IF NOT EXISTS shares_email_created ON shares(email, created);
+  CREATE TABLE IF NOT EXISTS pickup_codes (
+    lookup TEXT PRIMARY KEY,
+    share_id TEXT NOT NULL UNIQUE REFERENCES shares(id) ON DELETE CASCADE,
+    wrapped_key TEXT NOT NULL
+  );
 `)
 db.prepare("INSERT OR IGNORE INTO settings VALUES ('otp-key', ?)").run(randomBytes(32).toString('hex'))
 const otpKey = db.prepare("SELECT value FROM settings WHERE name = 'otp-key'").get().value
@@ -112,7 +117,7 @@ async function sendCode(req, res) {
     const response = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: env.RESEND_FROM, to: [email], subject: '临时分享登录验证码', text: `验证码：${code}\n10 分钟内有效。` }),
+      body: JSON.stringify({ from: env.RESEND_FROM, to: [email], subject: 'Pinbox 登录验证码', text: `验证码：${code}\n10 分钟内有效。` }),
       signal: AbortSignal.timeout(10000),
     })
     await response.body?.cancel()
@@ -163,6 +168,59 @@ async function upload(req, res, url) {
     throw fail(502, '存储暂不可用，请稍后重试')
   }
   json(res, 201, { id, expires })
+}
+async function pickupInput(req) {
+  try {
+    return JSON.parse(await body(req, 512))
+  } catch (error) {
+    if (error.status) throw error
+    throw fail(400, '取件码请求无效')
+  }
+}
+const lookupPattern = /^[a-f0-9]{64}$/
+async function createPickup(req, res, id) {
+  const email = user(req)
+  if (!email) throw fail(401, '请先登录')
+  const { lookup, wrappedKey } = (await pickupInput(req)) ?? {}
+  if (typeof lookup !== 'string' || !lookupPattern.test(lookup) ||
+      typeof wrappedKey !== 'string' || !/^[a-f0-9]{120}$/.test(wrappedKey)) {
+    throw fail(400, '取件码请求无效')
+  }
+  const share = db.prepare('SELECT expires FROM shares WHERE id = ? AND email = ? AND ready = 1').get(id, email)
+  if (!share) throw fail(404, '找不到此分享')
+  if (share.expires <= Date.now()) throw fail(410, '此分享已过期')
+  const result = db.prepare('INSERT OR IGNORE INTO pickup_codes VALUES (?, ?, ?)').run(hash(lookup), id, wrappedKey)
+  if (!result.changes) {
+    const existing = db.prepare('SELECT lookup, wrapped_key FROM pickup_codes WHERE share_id = ?').get(id)
+    if (existing?.lookup === hash(lookup) && existing.wrapped_key === wrappedKey) return json(res, 200, { ok: true })
+    if (existing) throw fail(409, '此分享已有取件码')
+    return json(res, 409, { error: '请重新生成取件码', retry: true })
+  }
+  json(res, 201, { ok: true })
+}
+const lookupCounts = new Map()
+let lookupMinute = -1
+let totalLookups = 0
+async function redeemPickup(req, res) {
+  const minute = Math.floor(Date.now() / 60000)
+  if (minute !== lookupMinute) {
+    lookupMinute = minute
+    lookupCounts.clear()
+    totalLookups = 0
+  }
+  const ip = ipAddress(req)
+  const count = lookupCounts.get(ip) ?? 0
+  if (totalLookups >= 300 || count >= 20) throw fail(429, '查询过于频繁，请稍后重试')
+  totalLookups++
+  lookupCounts.set(ip, count + 1)
+  const { lookup } = (await pickupInput(req)) ?? {}
+  if (typeof lookup !== 'string' || !lookupPattern.test(lookup)) throw fail(400, '取件码请求无效')
+  const result = db.prepare(`
+    SELECT s.id, p.wrapped_key AS wrappedKey FROM pickup_codes p
+    JOIN shares s ON s.id = p.share_id WHERE p.lookup = ? AND s.ready = 1 AND s.expires > ?
+  `).get(hash(lookup), Date.now())
+  if (!result) throw fail(404, '取件码无效或已过期')
+  json(res, 200, result)
 }
 async function download(res, id) {
   const share = db.prepare('SELECT * FROM shares WHERE id = ? AND ready = 1').get(id)
@@ -221,6 +279,9 @@ createServer({ requestTimeout: 45000 }, async (req, res) => {
       if (path === '/api/send-code') return await sendCode(req, res)
       if (path === '/api/verify-code') return await verifyCode(req, res)
       if (path === '/api/shares') return await upload(req, res, url)
+      if (path === '/api/pickup') return await redeemPickup(req, res)
+      const pickup = path.match(/^\/api\/shares\/([a-f0-9]{32})\/pickup$/)
+      if (pickup) return await createPickup(req, res, pickup[1])
       if (path === '/api/logout') {
         const digest = sessionDigest(req)
         if (digest) db.prepare('DELETE FROM sessions WHERE digest = ?').run(digest)

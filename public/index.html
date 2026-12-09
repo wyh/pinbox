@@ -3,13 +3,27 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>临时分享</title>
+  <title>Pinbox</title>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
   <main>
-    <header><a href="/">临时分享</a><button id="logout" class="quiet" hidden>退出</button></header>
+    <header><a href="/">Pinbox</a><button id="logout" class="quiet" hidden>退出</button></header>
+    <nav id="home-nav" class="switch" aria-label="分享或取件" hidden>
+      <button type="button" id="show-create" aria-pressed="true">创建分享</button>
+      <button type="button" id="show-pickup" aria-pressed="false">凭码取件</button>
+    </nav>
+    <section id="pickup" hidden>
+      <h1>凭码取件</h1>
+      <form id="pickup-form" method="post">
+        <label for="pickup-input">8 位取件码</label>
+        <div class="actions">
+          <input id="pickup-input" placeholder="ABCD EFGH" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
+          <button id="redeem" class="primary">打开分享</button>
+        </div>
+      </form>
+    </section>
     <section id="create" hidden>
       <h1>分享文件或文本</h1>
       <form id="share-form">
@@ -44,6 +58,11 @@
       <div id="result" hidden>
         <label for="link">分享链接</label>
         <div class="actions"><input id="link" readonly><button id="copy-link" type="button">复制链接</button></div>
+        <div class="actions"><button id="create-code" type="button">生成 8 位取件码</button></div>
+        <div id="code-result" hidden>
+          <label for="pickup-code">取件码</label>
+          <div class="actions"><input id="pickup-code" readonly><button id="copy-code" type="button">复制取件码</button></div>
+        </div>
       </div>
     </section>
     <section id="receive" hidden>
